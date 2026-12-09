@@ -6,7 +6,7 @@ import io
 import base64
 import numpy as np
 from PIL import Image
-from multiprocessing import Pool, current_process, Queue
+from multiprocessing import get_context
 from multiprocessing import TimeoutError as MPTimeout
 import functools
 
@@ -74,7 +74,9 @@ def _encode_result(arr: np.ndarray, w: int, h: int) -> bytes:
     +33% size and CPU, and the web layer only encodes what it really has to send).
     Previews and thumbnails are built later, outside the timed job.
     """
-    img = Image.fromarray(arr[:h, :w], "RGB")
+    # Dimension-changing operations pack their output at the start of the buffer.
+    rgb = arr.reshape(-1, 3)[:w * h].reshape(h, w, 3)
+    img = Image.fromarray(rgb, "RGB")
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88)
     return buf.getvalue()
@@ -190,7 +192,9 @@ def run_parallel(tasks: list, n_workers: int, timeout: float = 100.0) -> dict:
     Workers finish a task and immediately pick up the next available one (Pool handles this).
     """
     wall_start = time.perf_counter()
-    with Pool(processes=n_workers) as pool:
+    # A previous sequential run can leave OpenMP threads initialized in
+    # the web worker. Start clean child processes so they cannot inherit them.
+    with get_context("spawn").Pool(processes=n_workers) as pool:
         try:
             # map_async(...).get(timeout) instead of map(): if the OS kills a
             # worker (out of memory), plain map() waits forever.

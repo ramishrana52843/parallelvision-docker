@@ -46,3 +46,30 @@ See the step-by-step guide for the Jenkins installation, credentials and webhook
 After every build `sendBuildEmail()` (end of the `Jenkinsfile`) e-mails the result to the author of the pushed commit.
 Needs: SMTP set up in Manage Jenkins > System > E-mail Notification, and optionally the global properties
 `FALLBACK_EMAIL` (used when the commit address is a GitHub noreply address) and `OWNER_EMAIL` (gets a copy).
+
+## Assignment 3 Jenkins pipeline
+
+The existing `parallelvision-ci` Jenkins job tracks this repository's main branch
+and receives push events from the GitHub webhook at `/github-webhook/`.
+
+1. Checkout records the application commit SHA and its author email.
+2. Build starts the Flask and MySQL services from `docker-compose.assignment3.yml`
+   and waits for both health checks. MySQL is reachable on the Docker network.
+3. The test stage fetches [ParallelVision Selenium](https://github.com/ramishrana52843/parallelvision-selenium)
+   and builds and runs its headless Chrome image. Jenkins publishes the JUnit
+   report and archives browser screenshots.
+4. Jenkins sends the test summary and build URL to the checked-out commit's author
+   email using its configured SMTP sender. The build fails if the test report is
+   missing, a test fails, or fewer than 15 cases pass.
+
+Jenkins reads `/var/lib/jenkins/parallelvision-assignment3.env` on the EC2 host.
+Provision that file for the Jenkins service account with `MYSQL_PASSWORD`,
+`MYSQL_ROOT_PASSWORD`, and `SECRET_KEY`. `WEB_PORT` defaults to 8081.
+The Compose project is `parallelvision-a3` and uses a named MySQL volume.
+The grader can start the deployment by pushing to main. Stop the assignment
+stack for the initial grading state using:
+
+```sh
+docker compose --env-file /var/lib/jenkins/parallelvision-assignment3.env \
+  -f docker-compose.assignment3.yml stop
+```

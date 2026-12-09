@@ -1,134 +1,85 @@
-// Jenkinsfile - Assignment 2, Part II: containerized automation pipeline
-//
-// Plugins used:  Git (checkout)  +  Pipeline (this file)  +  Docker Pipeline (docker.image().inside)
-// Trigger:       GitHub webhook  (configured in the job: "GitHub hook trigger for GITScm polling")
-//
-// What a build does:
-//   1. fetches the code from GitHub
-//   2. checks the code inside a throw-away Python container
-//   3. starts the database + web containers with docker-compose.ci.yml
-//      (the code is attached to the web container as a volume)
-//   4. proves the stack works: health check, then the tables in the MySQL container
-//   5. e-mails the build result to the person who made the push (see sendBuildEmail below)
-//
-// Secrets are NOT in this file. They come from Jenkins credentials (IDs below).
-
 pipeline {
     agent any
 
     options {
-        skipDefaultCheckout(true)               // we do the checkout ourselves in stage 1
-        timestamps()                            // time stamp on every console line
-        disableConcurrentBuilds()               // two pushes must not run two builds at once
-        timeout(time: 25, unit: 'MINUTES')
-        buildDiscarder(logRotator(numToKeepStr: '10'))
+        skipDefaultCheckout()
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
     }
 
-    parameters {
-        booleanParam(name: 'TEARDOWN', defaultValue: false,
-                     description: 'Stop and remove the CI containers at the end (the database volume is kept)')
+    triggers {
+        githubPush()
     }
 
     environment {
-        COMPOSE_FILE = 'docker-compose.ci.yml'  // so plain "docker compose ..." uses this file
-        // S3_BUCKET / AWS_REGION: Manage Jenkins > System > Global properties > Environment variables
-        S3_BUCKET    = "${env.S3_BUCKET ?: ''}"
-        AWS_REGION   = "${env.AWS_REGION ?: 'eu-north-1'}"
-        // Also global properties: FALLBACK_EMAIL (used if the commit address is unusable)
-        // and OWNER_EMAIL (gets a copy of every result mail). Both are optional.
+        DEPLOY_ENV = '/var/lib/jenkins/parallelvision-assignment3.env'
+        COMPOSE_FILE = 'docker-compose.assignment3.yml'
+        TEST_REPOSITORY = 'https://github.com/ramishrana52843/parallelvision-selenium.git'
+        TEST_IMAGE = 'parallelvision-selenium:assignment3'
+        TEST_NETWORK = 'parallelvision-a3_default'
+        APP_BASE_URL = 'http://web:8000'
+        PUBLIC_APP_URL = 'http://13.51.64.106:8081/'
     }
 
     stages {
-
-        stage('Checkout from GitHub') {
+        stage('Checkout application') {
             steps {
-                checkout scm                    // Git plugin: clones the repo + branch of this job
-                sh 'git log -1 --pretty=format:"commit %h by %an: %s"'
+                deleteDir()
+                checkout scm
+                script {
+                    env.APP_COMMIT = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.COMMIT_EMAIL = sh(script: 'git log -1 --format=%ae HEAD', returnStdout: true).trim()
+                }
             }
         }
 
-        stage('Check Docker') {
+        stage('Build and deploy') {
             steps {
                 sh '''
-                    docker version --format 'server {{.Server.Version}}'
-                    docker compose version
+                    docker compose --env-file "$DEPLOY_ENV" up -d --build --wait --wait-timeout 180
+                    docker compose --env-file "$DEPLOY_ENV" ps
                 '''
             }
         }
 
-        stage('Static checks in a Python container') {
+        stage('Selenium tests') {
             steps {
+                dir('selenium-suite') {
+                    git branch: 'main', url: env.TEST_REPOSITORY
+                }
                 script {
-                    // Docker Pipeline plugin: run the commands INSIDE a container.
-                    // The workspace is mounted automatically; HOME=/tmp lets pip --user work.
-                    docker.image('python:3.12').inside('-e HOME=/tmp -e PIP_DISABLE_PIP_VERSION_CHECK=1') {
-                        sh '''
-                            python --version
-                            pip install --user --quiet jinja2
-                            python -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]; print('python syntax ok')" \
-                                application.py auth.py config.py mailer.py models.py processor.py storage.py
-                            python ci/check_templates.py
-                            g++ -O2 -fopenmp -shared -fPIC -o /tmp/check.so cpp/filters.cpp -lm
-                            echo "C++ library compiles"
+                    env.TEST_COMMIT = sh(
+                        script: 'git -C selenium-suite rev-parse HEAD',
+                        returnStdout: true
+                    ).trim()
+                    int exitCode = sh(
+                        returnStatus: true,
+                        script: '''
+                            set -eu
+                            mkdir -p reports
+                            docker build -t "$TEST_IMAGE" selenium-suite
+                            docker run --rm --network "$TEST_NETWORK" \\
+                                --user "$(id -u):$(id -g)" \\
+                                --shm-size=128m \\
+                                -e BASE_URL="$APP_BASE_URL" \\
+                                -v "$WORKSPACE/reports:/reports" "$TEST_IMAGE"
                         '''
+                    )
+                    if (!fileExists('reports/selenium.xml')) {
+                        error("Selenium produced no JUnit report (runner exit code ${exitCode}).")
+                    }
+                    def results = junit testResults: 'reports/selenium.xml', skipMarkingBuildUnstable: true
+                    env.TEST_SUMMARY = "${results.passCount} passed, ${results.failCount} failed, " +
+                        "${results.skipCount} skipped (${results.totalCount} total)."
+                    echo "Selenium results: ${env.TEST_SUMMARY}"
+                    if (exitCode != 0 || results.failCount > 0 || results.passCount < 15) {
+                        error("Selenium did not pass the test gate (runner exit code ${exitCode}).")
                     }
                 }
             }
-        }
-
-        stage('Start stack with docker compose') {
-            steps {
-                withCredentials([
-                    string(credentialsId: 'pv-secret-key',         variable: 'SECRET_KEY'),
-                    string(credentialsId: 'pv-db-password',        variable: 'MYSQL_PASSWORD'),
-                    string(credentialsId: 'pv-db-root-password',   variable: 'MYSQL_ROOT_PASSWORD')
-                ]) {
-                    sh '''
-                        docker compose config -q
-                        echo "--- database container (kept running, data lives in a volume)"
-                        docker compose up -d --wait db
-                        echo "--- web container (recreated every build so it runs the NEW code)"
-                        docker compose up -d --force-recreate --no-deps web
-                    '''
-                }
-            }
-        }
-
-        stage('Smoke test') {
-            steps {
-                sh '''
-                    for i in $(seq 1 60); do
-                        if curl -fsS http://localhost:8081/health | grep -q '"status":"ok"'; then
-                            echo "application is healthy (attempt $i)"
-                            exit 0
-                        fi
-                        sleep 3
-                    done
-                    echo "application did not become healthy"
-                    docker logs --tail 60 pvci_web
-                    exit 1
-                '''
-            }
-        }
-
-        stage('Database check') {
-            steps {
-                // the password variable is read INSIDE the db container, not by Jenkins
-                sh '''
-                    docker exec pvci_db sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SHOW TABLES;" "$MYSQL_DATABASE"'
-                '''
-            }
-        }
-
-        stage('Teardown (optional)') {
-            when { expression { return params.TEARDOWN } }
-            steps {
-                withCredentials([
-                    string(credentialsId: 'pv-secret-key',         variable: 'SECRET_KEY'),
-                    string(credentialsId: 'pv-db-password',        variable: 'MYSQL_PASSWORD'),
-                    string(credentialsId: 'pv-db-root-password',   variable: 'MYSQL_ROOT_PASSWORD')
-                ]) {
-                    sh 'docker compose down'
+            post {
+                always {
+                    archiveArtifacts artifacts: 'reports/selenium.xml,reports/*.png', allowEmptyArchive: true
                 }
             }
         }
@@ -136,67 +87,25 @@ pipeline {
 
     post {
         always {
-            sh 'docker ps --filter "name=pvci_" --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}" || true'
             script {
-                sendBuildEmail()
+                def recipient = env.COMMIT_EMAIL ?: ''
+                if (recipient ==~ /[A-Za-z0-9._%+!#$&'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/) {
+                    mail to: recipient,
+                        subject: "ParallelVision ${env.JOB_NAME} #${env.BUILD_NUMBER}: ${currentBuild.currentResult}",
+                        body: """\
+Build result: ${currentBuild.currentResult}
+Selenium results: ${env.TEST_SUMMARY ?: 'No JUnit results were published. See the build log.'}
+
+Application commit: ${env.APP_COMMIT}
+Test commit: ${env.TEST_COMMIT ?: 'Test repository checkout was not reached.'}
+Application: ${env.PUBLIC_APP_URL}
+Build and test results: ${env.BUILD_URL}
+"""
+                    echo 'Test notification handed to the configured Jenkins SMTP server.'
+                } else {
+                    echo 'Test notification skipped because the commit author email is missing or invalid.'
+                }
             }
         }
-        success {
-            echo 'BUILD OK - the web app is running at http://<server-ip>:8081/'
-        }
-        failure {
-            sh 'docker logs --tail 80 pvci_web || true'
-            echo 'BUILD FAILED - read the stage that is red, and the container log above.'
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// E-mail the build result to the person who made the push.
-//   * recipient = the author address of the commit that was just built
-//   * if that address is missing or a GitHub "noreply" address, FALLBACK_EMAIL is used
-//   * OWNER_EMAIL (optional) gets a copy
-// SMTP is configured once in Manage Jenkins > System > E-mail Notification.
-// A problem with e-mail never changes the build result.
-// ---------------------------------------------------------------------------
-def sendBuildEmail() {
-    def author  = sh(script: 'git log -1 --pretty=format:%ae || true', returnStdout: true).trim()
-    def pusher  = sh(script: 'git log -1 --pretty=format:%an || true', returnStdout: true).trim()
-    def commit  = sh(script: 'git log -1 --pretty=format:%h || true',  returnStdout: true).trim()
-    def message = sh(script: 'git log -1 --pretty=format:%s || true',  returnStdout: true).trim()
-
-    def recipient = author
-    if (!recipient || recipient.endsWith('noreply.github.com')) {
-        recipient = env.FALLBACK_EMAIL ?: ''
-    }
-    if (!recipient) {
-        echo 'E-mail skipped: no commit author address and FALLBACK_EMAIL is not set.'
-        return
-    }
-
-    def result  = currentBuild.currentResult
-    def subject = "[ParallelVision CI] ${result}: ${env.JOB_NAME} #${env.BUILD_NUMBER}"
-    def body = """Build result: ${result}
-
-Job:        ${env.JOB_NAME}
-Build:      #${env.BUILD_NUMBER}
-Commit:     ${commit} - ${message}
-Pushed by:  ${pusher} <${author}>
-
-Build page:     ${env.BUILD_URL}
-Console output: ${env.BUILD_URL}console
-
-On success the web application is running on port 8081 of the Jenkins server.
-"""
-
-    try {
-        if (env.OWNER_EMAIL) {
-            mail to: recipient, cc: env.OWNER_EMAIL, subject: subject, body: body
-        } else {
-            mail to: recipient, subject: subject, body: body
-        }
-        echo "Build result e-mailed to ${recipient}"
-    } catch (err) {
-        echo "Could not send the e-mail: ${err}"
     }
 }

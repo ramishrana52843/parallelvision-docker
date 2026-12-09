@@ -8,3 +8,6 @@ venv/
 libfilters.so
 *.zip
 instance/
+secrets/
+reports/
+selenium-suite/

@@ -10,7 +10,31 @@ import os
 from sqlalchemy.engine import URL
 
 
+def _secret(name: str, default: str = "") -> str:
+    """Read a value from a Docker secret file, falling back to an env var.
+
+    Docker Compose mounts each secret as a file under /run/secrets/.
+    NAME_FILE (e.g. DB_PASSWORD_FILE) holds the path to that file.
+    """
+    path = os.environ.get(f"{name}_FILE")
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    return os.environ.get(name, default)
+
+
 def _database_url() -> str:
+    # 0. Docker Compose: host/user/name from env, password from a secret file
+    if os.environ.get("DB_HOST"):
+        return URL.create(
+            "mysql+pymysql",
+            username=os.environ.get("DB_USER", "appuser"),
+            password=_secret("DB_PASSWORD"),
+            host=os.environ["DB_HOST"],
+            port=int(os.environ.get("DB_PORT", 3306)),
+            database=os.environ.get("DB_NAME", "parallelvision"),
+        ).render_as_string(hide_password=False)
+
     # 1. Explicit URL wins, e.g. mysql+pymysql://user:pass@host:3306/dbname
     if os.environ.get("DATABASE_URL"):
         return os.environ["DATABASE_URL"]
@@ -32,7 +56,7 @@ def _database_url() -> str:
 
 
 class Config:
-    SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me")
+    SECRET_KEY = _secret("SECRET_KEY", "dev-only-change-me")
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50 MB per request
 
     SQLALCHEMY_DATABASE_URI = _database_url()
